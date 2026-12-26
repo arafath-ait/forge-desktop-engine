@@ -1,0 +1,1217 @@
+/**
+ * Forge Desktop Engine: js/nodes.js
+ *
+ * The node data here is the source of truth. THREE objects and 2D records are
+ * views built from it, so delete/undo/load simply rebuild them.
+ *
+ * PUBLIC API (Forge.nodes)
+ *   create(type, {name, parentId, transform, components, select}) -> id | null
+ *   remove(id)  duplicate(id)  rename(id, name)  reparent(id, parentId)
+ *   setProp(id, 'transform.position.x', value)  addComponent(id, type)
+ *   get(id)  getAll()  types  serialize()  deserialize(data)  clear()
+ *   Edits return false/null if invalid or while the game is not stopped.
+ *   get/getAll return copies; change nodes only through these methods.
+ *
+ * EVENTS
+ *   nodes:change                  tree structure or names changed
+ *   node:built   {id, node}       visuals (re)built: attach textures/models here
+ *   node:updated {id, prop}       a property changed
+ *   node:removed {id}
+ *
+ * CONVENTIONS
+ *   Rotation is in degrees. Types ending in "2D" live on the 2D canvas
+ *   (+y down, position.z is the draw order); all others live in the 3D scene.
+ */
+
+import * as THREE from 'three';
+import { Forge } from './engine.js';
+
+const HISTORY_LIMIT = 200;
+const DRAG_TYPE = 'application/x-forge-node';
+const AXES = ['x', 'y', 'z'];
+
+const $ = (selector, root = document) => root.querySelector(selector);
+const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
+
+const dom = {
+  tree: $('#scene-tree'),
+  treeBody: $('#scene-tree').parentElement,
+  search: $('#input-scene-search'),
+  menu: $('#context-menu'),
+  crumbs: $('#breadcrumbs ol'),
+  form: $('#inspector-form'),
+  addModal: $('#modal-add-node'),
+  addSearch: $('#input-node-search'),
+  componentModal: $('#modal-add-component'),
+};
+
+/* ========================================================================
+ * 1. SCHEMA
+ * ===================================================================== */
+const COMPONENTS = {
+  physics: { body: 'none', shape: 'box', mass: 1, isTrigger: false },
+  material: { color: '#cccccc', texture: null, metalness: 0, roughness: 0.8, opacity: 1 },
+  audio: { clip: null, volume: 1, autoplay: false, loop: false },
+  script: { id: null },
+};
+const ENUMS = {
+  'physics.body': ['none', 'static', 'dynamic', 'kinematic'],
+  'physics.shape': ['box', 'sphere', 'capsule', 'mesh'],
+};
+const UNIT_RANGE = new Set(['material.metalness', 'material.roughness', 'material.opacity', 'audio.volume']);
+
+const body = (mode, extra) => ({ physics: { body: mode, ...extra } });
+const sprite = () => ({ material: { color: '#6c8cff' } });
+const light = (color = '#ffffff') => ({ material: { color } });
+const audio = () => ({ audio: {} });
+
+/** Default components per node type. Keys match #modal-add-node. */
+const TYPES = {
+  Node3D: {}, MeshInstance3D: { material: {} }, Model3D: {},
+  Node2D: {}, Sprite2D: sprite(), AnimatedSprite2D: sprite(),
+  Label2D: { material: { color: '#dbe2ee' } }, TileMap2D: sprite(),
+  StaticBody3D: body('static'), RigidBody3D: body('dynamic'),
+  CharacterBody3D: body('kinematic', { shape: 'capsule' }),
+  Area3D: body('static', { isTrigger: true }), CollisionShape3D: body('none'),
+  StaticBody2D: body('static'), RigidBody2D: body('dynamic'),
+  CharacterBody2D: body('kinematic'),
+  Area2D: body('static', { isTrigger: true }), CollisionShape2D: body('none'),
+  Camera3D: {}, Camera2D: {},
+  DirectionalLight3D: light(), OmniLight3D: light('#ffe2b0'),
+  SpotLight3D: light(), AmbientLight3D: light('#8090b0'),
+  AudioStreamPlayer: audio(), AudioStreamPlayer2D: audio(), AudioStreamPlayer3D: audio(),
+};
+
+const DEFAULT_POSES = {
+  Camera3D: { position: { x: 0, y: 2, z: 6 } },
+  DirectionalLight3D: { position: { x: 0, y: 4, z: 0 }, rotation: { x: -50, y: 30, z: 0 } },
+  OmniLight3D: { position: { x: 0, y: 3, z: 0 } },
+  SpotLight3D: { position: { x: 0, y: 4, z: 0 }, rotation: { x: -90, y: 0, z: 0 } },
+};
+
+const is2D = (type) => type.endsWith('2D');
+const isLight = (type) => type.includes('Light');
+const clone = (value) => structuredClone(value);
+const round = (v) => Math.round(v * 1e4) / 1e4;
+const stopped = () => Forge.state.playState === 'stopped';
+const newId = () => `n${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
+
+const defaultTransform = () => ({
+  position: { x: 0, y: 0, z: 0 },
+  rotation: { x: 0, y: 0, z: 0 },
+  scale: { x: 1, y: 1, z: 1 },
+});
+
+/** Returns a clean value for a component prop, or undefined if invalid. */
+function coerce(path, value) {
+  const [group, key] = path.split('.');
+  if (!Object.hasOwn(COMPONENTS, group) || !Object.hasOwn(COMPONENTS[group], key)) return undefined;
+  const fallback = COMPONENTS[group][key];
+
+  if (ENUMS[path]) return ENUMS[path].includes(value) ? value : undefined;
+  if (key === 'color') return /^#[0-9a-f]{6}$/i.test(value) ? value.toLowerCase() : undefined;
+  if (typeof fallback === 'boolean') return typeof value === 'boolean' ? value : undefined;
+  if (typeof fallback === 'number') {
+    const n = value === '' || value === null ? NaN : Number(value);
+    if (!Number.isFinite(n)) return undefined;
+    return UNIT_RANGE.has(path) ? Math.min(Math.max(n, 0), 1) : Math.max(n, 0);
+  }
+  if (value === null || value === '') return null;  // asset references
+  return typeof value === 'string' ? value : undefined;
+}
+
+function makeComponent(type, data = {}) {
+  const component = { ...COMPONENTS[type] };
+  for (const [key, value] of Object.entries(data ?? {})) {
+    const clean = coerce(`${type}.${key}`, value);
+    if (clean !== undefined) component[key] = clean;
+  }
+  return component;
+}
+
+function mergeTransform(base, patch = {}) {
+  for (const group of Object.keys(base)) {
+    for (const axis of AXES) {
+      const v = patch?.[group]?.[axis];
+      if (Number.isFinite(v)) base[group][axis] = v;
+    }
+  }
+  return base;
+}
+
+/* ========================================================================
+ * 2. STORE
+ * ===================================================================== */
+const nodes = new Map();
+let roots = [];
+
+const siblingsOf = (parentId) => (parentId === null ? roots : nodes.get(parentId).children);
+
+/** Ids of a node and all descendants, parents first. */
+function subtree(id, out = []) {
+  out.push(id);
+  nodes.get(id).children.forEach((child) => subtree(child, out));
+  return out;
+}
+
+const orderedIds = () => roots.flatMap((id) => subtree(id));
+
+function ancestors(id) {
+  const chain = [];
+  for (let p = nodes.get(id)?.parentId; p != null; p = nodes.get(p)?.parentId) chain.unshift(p);
+  return chain;
+}
+
+function uniqueName(base, parentId) {
+  const taken = new Set(siblingsOf(parentId).map((id) => nodes.get(id).name));
+  if (!taken.has(base)) return base;
+  const stem = base.replace(/\d+$/, '') || base;
+  const digits = /(2D|3D)$/.test(stem) ? '_' : '';  // "Node3D_2", not "Node3D2"
+  const root = /(2D|3D)$/.test(base) ? base : stem;
+  let n = 2;
+  while (taken.has(`${root}${digits}${n}`)) n++;
+  return `${root}${digits}${n}`;
+}
+
+/* ========================================================================
+ * 3. 3D VIEWS
+ * ===================================================================== */
+const rad = THREE.MathUtils.degToRad;
+const deg = THREE.MathUtils.radToDeg;
+
+/** Nearest ancestor that exists in the 3D scene. */
+function parent3D(id) {
+  return ancestors(id).reverse().find((a) => !is2D(nodes.get(a).type)) ?? null;
+}
+
+function visual(mesh, flags = {}) {
+  Object.assign(mesh.userData, { forgeVisual: true }, flags);
+  return mesh;
+}
+
+const marker = (geometry, color) => visual(
+  new THREE.Mesh(geometry, new THREE.MeshBasicMaterial({ color, wireframe: true })),
+  { editorOnly: true },
+);
+
+function colliderGeometry(shape) {
+  if (shape === 'sphere') return new THREE.SphereGeometry(0.55, 16, 10);
+  if (shape === 'capsule') return new THREE.CapsuleGeometry(0.4, 0.8, 4, 12);
+  return new THREE.BoxGeometry(1.02, 1.02, 1.02);  // box and mesh
+}
+
+function disposeVisuals(object) {
+  for (const child of [...object.children]) {
+    if (!child.userData.forgeVisual) continue;
+    child.geometry?.dispose();
+    child.material?.dispose();
+    child.dispose?.();  // light shadow maps
+    object.remove(child);
+  }
+}
+
+/** (Re)creates the meshes, lights and helpers under a node's group. */
+function decorate(node, object) {
+  disposeVisuals(object);
+  const { type, components } = node;
+  const color = components.material?.color ?? '#ffffff';
+
+  if (type === 'MeshInstance3D') {
+    const m = components.material ?? COMPONENTS.material;
+    const mesh = visual(new THREE.Mesh(
+      new THREE.BoxGeometry(1, 1, 1),
+      new THREE.MeshStandardMaterial({
+        color: m.color, metalness: m.metalness, roughness: m.roughness,
+        opacity: m.opacity, transparent: m.opacity < 1,
+      }),
+    ));
+    mesh.castShadow = mesh.receiveShadow = true;
+    object.add(mesh);
+  } else if (type === 'Model3D') {
+    // Placeholder until assets.js attaches a model on node:built
+    object.add(visual(new THREE.Mesh(
+      new THREE.IcosahedronGeometry(0.6),
+      new THREE.MeshBasicMaterial({ color: 0x8d99ae, wireframe: true }),
+    )));
+  } else if (type === 'Camera3D') {
+    object.add(visual(new THREE.PerspectiveCamera(60, 16 / 9, 0.1, 1000)));
+    const cone = marker(new THREE.ConeGeometry(0.4, 0.6, 4), 0xb48cff);
+    cone.rotation.x = Math.PI / 2;  // wide end faces -Z, the view direction
+    object.add(cone);
+  } else if (isLight(type)) {
+    let lamp;
+    if (type === 'DirectionalLight3D') lamp = new THREE.DirectionalLight(color, 1.5);
+    else if (type === 'OmniLight3D') lamp = new THREE.PointLight(color, 20, 20);
+    else if (type === 'SpotLight3D') lamp = new THREE.SpotLight(color, 40, 30, Math.PI / 6, 0.3);
+    else lamp = new THREE.AmbientLight(color, 0.6);
+    object.add(visual(lamp));
+    if (lamp.target) {  // aim along the node's -Z so rotating the node aims the light
+      lamp.position.set(0, 0, 0);
+      lamp.target.position.set(0, 0, -1);
+      object.add(visual(lamp.target));
+    }
+    object.add(marker(new THREE.SphereGeometry(0.2, 8, 6), color));
+  } else if (!components.physics) {
+    object.add(marker(new THREE.OctahedronGeometry(0.2), 0x8d99ae));  // empties stay clickable
+  }
+
+  if (components.physics) {
+    object.add(visual(new THREE.Mesh(
+      colliderGeometry(components.physics.shape),
+      new THREE.MeshBasicMaterial({ color: 0x4fd1e0, wireframe: true }),
+    ), { isCollider: true }));
+  }
+}
+
+function apply3D(node, object) {
+  const { position: p, rotation: r, scale: s } = node.transform;
+  object.position.set(p.x, p.y, p.z);
+  object.rotation.set(rad(r.x), rad(r.y), rad(r.z));
+  object.scale.set(s.x, s.y, s.z);
+  object.visible = node.visible;
+  object.name = node.name;
+}
+
+/* ========================================================================
+ * 4. 2D VIEWS (records hold world space; node data is relative to the parent)
+ * ===================================================================== */
+const IDENTITY_2D = { x: 0, y: 0, rotation: 0, scaleX: 1, scaleY: 1 };
+
+function compose2D(parent, t) {
+  const a = rad(parent.rotation);
+  const x = t.position.x * parent.scaleX;
+  const y = t.position.y * parent.scaleY;
+  return {
+    x: parent.x + x * Math.cos(a) - y * Math.sin(a),
+    y: parent.y + x * Math.sin(a) + y * Math.cos(a),
+    rotation: parent.rotation + t.rotation.z,
+    scaleX: parent.scaleX * t.scale.x,
+    scaleY: parent.scaleY * t.scale.y,
+  };
+}
+
+/** Combined transform of a node's 2D ancestors. */
+function parentWorld2D(id) {
+  return ancestors(id)
+    .filter((a) => is2D(nodes.get(a).type))
+    .reduce((world, a) => compose2D(world, nodes.get(a).transform), IDENTITY_2D);
+}
+
+/** World values -> a local transform (keeps the unused 3D axes of `base`). */
+function toLocal2D(parent, world, base) {
+  const a = -rad(parent.rotation);
+  const dx = world.x - parent.x;
+  const dy = world.y - parent.y;
+  const t = clone(base);
+  t.position.x = round((dx * Math.cos(a) - dy * Math.sin(a)) / (parent.scaleX || 1));
+  t.position.y = round((dx * Math.sin(a) + dy * Math.cos(a)) / (parent.scaleY || 1));
+  t.rotation.z = round(world.rotation - parent.rotation);
+  t.scale.x = round(world.scaleX / (parent.scaleX || 1));
+  t.scale.y = round(world.scaleY / (parent.scaleY || 1));
+  return t;
+}
+
+const isShown = (id) => [...ancestors(id), id].every((n) => nodes.get(n).visible);
+
+/** `this` is the 2D record (engine.js calls record.draw(ctx)). */
+const DRAWERS = {
+  sprite(ctx) {
+    const { width: w, height: h } = this;
+    ctx.globalAlpha = this.opacity;
+    if (this.image?.complete && this.image.naturalWidth) {
+      ctx.drawImage(this.image, -w / 2, -h / 2, w, h);
+    } else {
+      ctx.fillStyle = this.color;
+      ctx.fillRect(-w / 2, -h / 2, w, h);
+    }
+  },
+  label(ctx) {
+    ctx.globalAlpha = this.opacity;
+    ctx.fillStyle = this.color;
+    ctx.font = '24px system-ui';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(this.name, 0, 0);
+  },
+  tilemap(ctx) {
+    const { width: w, height: h } = this;
+    ctx.globalAlpha = this.opacity;
+    ctx.fillStyle = this.color;
+    for (let i = 0; i < 4; i++) {
+      for (let j = 0; j < 4; j++) ctx.fillRect(-w / 2 + (i * w) / 4 + 1, -h / 2 + (j * h) / 4 + 1, w / 4 - 2, h / 4 - 2);
+    }
+  },
+  marker(ctx) {  // editor-only cross for nodes with nothing to render
+    if (!stopped()) return;
+    ctx.strokeStyle = '#8d99ae';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(-10, 0); ctx.lineTo(10, 0);
+    ctx.moveTo(0, -10); ctx.lineTo(0, 10);
+    ctx.stroke();
+  },
+};
+
+function sync2D(id) {
+  const node = nodes.get(id);
+  const record = Forge.nodes2D.get(id) ?? {};
+  const { type, components } = node;
+  const physics = components.physics;
+
+  Object.assign(record, compose2D(parentWorld2D(id), node.transform), {
+    name: node.name,
+    visible: isShown(id),
+    zIndex: node.transform.position.z,
+    width: type === 'Label2D' ? 120 : type === 'TileMap2D' ? 128 : 64,
+    height: type === 'Label2D' ? 32 : type === 'TileMap2D' ? 128 : 64,
+    color: components.material?.color ?? '#8d99ae',
+    opacity: components.material?.opacity ?? 1,
+    draw: type.includes('Sprite') ? DRAWERS.sprite
+      : type === 'Label2D' ? DRAWERS.label
+        : type === 'TileMap2D' ? DRAWERS.tilemap : DRAWERS.marker,
+    collider: physics ? { shape: physics.shape === 'sphere' ? 'circle' : 'box', width: 64, height: 64, radius: 32 } : undefined,
+  });
+  Forge.nodes2D.set(id, record);
+}
+
+/* ---------- Build / destroy / refresh ---------- */
+function build(id) {
+  const node = nodes.get(id);
+  if (is2D(node.type)) {
+    sync2D(id);
+  } else {
+    const object = new THREE.Group();
+    apply3D(node, object);
+    decorate(node, object);
+    Forge.addObject(id, object, parent3D(id));
+    // Without WebGL there is no scene; register anyway so the node stays selectable
+    if (!Forge.sceneObjects.has(id)) {
+      object.userData.forgeId = id;
+      Forge.sceneObjects.get(parent3D(id))?.add(object);
+      Forge.sceneObjects.set(id, object);
+    }
+  }
+  Forge.emit('node:built', { id, node: clone(node) });
+}
+
+function destroy(ids) {
+  if (ids.includes(Forge.state.selectedId)) Forge.select(null);
+  for (const id of [...ids].reverse()) {
+    const object = Forge.sceneObjects.get(id);
+    if (object) {
+      disposeVisuals(object);
+      Forge.removeObject(id);
+    }
+    Forge.nodes2D.delete(id);
+  }
+}
+
+/** Pushes node data into the existing view. */
+function refresh(id, prop = '') {
+  const node = nodes.get(id);
+  if (is2D(node.type)) {
+    subtree(id).filter((n) => is2D(nodes.get(n).type)).forEach(sync2D);
+  } else {
+    const object = Forge.sceneObjects.get(id);
+    if (!object) return;
+    apply3D(node, object);
+    if (/^(material|physics|components)/.test(prop)) {
+      decorate(node, object);
+      Forge.refreshOverlays();
+      Forge.emit('node:built', { id, node: clone(node) });
+    }
+    // 2D descendants don't inherit from 3D parents, but visibility carries over
+    subtree(id).filter((n) => is2D(nodes.get(n).type)).forEach(sync2D);
+  }
+}
+
+/* ========================================================================
+ * 5. UNDO / REDO
+ * ===================================================================== */
+const undoStack = [];
+const redoStack = [];
+
+function updateHistoryButtons() {
+  Forge.history.setAvailability(undoStack.length > 0, redoStack.length > 0);
+}
+
+/** Commands are recorded after the change has already been made. */
+function record(command) {
+  undoStack.push(command);
+  if (undoStack.length > HISTORY_LIMIT) undoStack.shift();
+  redoStack.length = 0;
+  updateHistoryButtons();
+  Forge.setDirty();
+}
+
+function step(from, to, method) {
+  if (!stopped()) return;
+  commitPending();
+  const command = from.pop();
+  if (!command) return;
+  command[method]();
+  to.push(command);
+  updateHistoryButtons();
+  Forge.setDirty();
+  populateInspector();
+}
+
+/* ========================================================================
+ * 6. OPERATIONS
+ * ===================================================================== */
+function changed() {
+  renderTree();
+  Forge.emit('nodes:change');
+}
+
+/** Inserts a snapshot (node copies, parents first). The first entry is its root. */
+function insert(snapshot, index) {
+  const copies = clone(snapshot);
+  copies.forEach((n) => nodes.set(n.id, n));
+  const top = copies[0];
+  const siblings = siblingsOf(top.parentId);
+  siblings.splice(index ?? siblings.length, 0, top.id);
+  copies.forEach((n) => build(n.id));
+  changed();
+}
+
+/** Removes a subtree and returns what is needed to put it back. */
+function extract(id) {
+  const ids = subtree(id);
+  const snapshot = ids.map((n) => clone(nodes.get(n)));
+  const siblings = siblingsOf(nodes.get(id).parentId);
+  const index = siblings.indexOf(id);
+  destroy(ids);
+  siblings.splice(index, 1);
+  ids.forEach((n) => nodes.delete(n));
+  changed();
+  ids.forEach((n) => Forge.emit('node:removed', { id: n }));
+  return { snapshot, index };
+}
+
+function create(type, options = {}) {
+  if (!stopped() || !Object.hasOwn(TYPES, type)) return null;
+  const parentId = options.parentId ?? null;
+  if (parentId !== null && !nodes.has(parentId)) return null;
+
+  const components = {};
+  for (const [name, data] of Object.entries(TYPES[type])) components[name] = makeComponent(name, data);
+  for (const [name, data] of Object.entries(options.components ?? {})) {
+    if (Object.hasOwn(COMPONENTS, name)) components[name] = makeComponent(name, { ...components[name], ...data });
+  }
+
+  const node = {
+    id: newId(),
+    name: uniqueName(String(options.name || type).slice(0, 80), parentId),
+    type,
+    parentId,
+    children: [],
+    visible: true,
+    expanded: true,
+    transform: mergeTransform(mergeTransform(defaultTransform(), DEFAULT_POSES[type]), options.transform),
+    components,
+  };
+
+  if (parentId !== null) nodes.get(parentId).expanded = true;
+  insert([node]);
+  const index = siblingsOf(parentId).indexOf(node.id);
+  const snapshot = [clone(node)];
+  record({ undo: () => extract(node.id), redo: () => insert(snapshot, index) });
+  if (options.select) Forge.select(node.id);
+  return node.id;
+}
+
+function remove(id) {
+  if (!stopped() || !nodes.has(id)) return false;
+  commitPending();
+  const { snapshot, index } = extract(id);
+  record({ undo: () => { insert(snapshot, index); Forge.select(id); }, redo: () => extract(id) });
+  return true;
+}
+
+function duplicate(id) {
+  if (!stopped() || !nodes.has(id)) return null;
+  commitPending();
+  const source = subtree(id).map((n) => clone(nodes.get(n)));
+  const map = new Map(source.map((n) => [n.id, newId()]));
+  const parentId = nodes.get(id).parentId;
+  const copies = source.map((n, i) => ({
+    ...n,
+    id: map.get(n.id),
+    parentId: i === 0 ? parentId : map.get(n.parentId),
+    children: n.children.map((c) => map.get(c)),
+  }));
+  copies[0].name = uniqueName(copies[0].name, parentId);
+  const index = siblingsOf(parentId).indexOf(id) + 1;
+  const newRoot = copies[0].id;
+  insert(copies, index);
+  record({ undo: () => extract(newRoot), redo: () => insert(copies, index) });
+  Forge.select(newRoot);
+  return newRoot;
+}
+
+/** Writes one value and updates the views. Paths are validated by callers. */
+function write(id, path, value) {
+  const node = nodes.get(id);
+  if (!node) return;
+  const keys = path.split('.');
+  if (keys[0] === 'name' || keys[0] === 'visible') {
+    node[keys[0]] = value;
+  } else if (keys[0] === 'transform') {
+    if (keys.length === 1) node.transform = clone(value);
+    else node.transform[keys[1]][keys[2]] = value;
+  } else {
+    node.components[keys[0]][keys[1]] = value;
+  }
+  refresh(id, path);
+  if (path === 'name') {
+    if (Forge.state.selectedId === id) Forge.select(id);  // refresh the status bar
+    changed();
+  } else if (path === 'visible') {
+    changed();
+  }
+  Forge.emit('node:updated', { id, prop: path });
+}
+
+function read(id, path) {
+  const node = nodes.get(id);
+  const keys = path.split('.');
+  let value = keys[0] === 'name' || keys[0] === 'visible' || keys[0] === 'transform' ? node : node.components;
+  for (const key of keys) value = value?.[key];
+  return value !== null && typeof value === 'object' ? clone(value) : value;
+}
+
+function recordChange(id, path, before, after) {
+  if (JSON.stringify(before) === JSON.stringify(after)) return;
+  record({ undo: () => write(id, path, before), redo: () => write(id, path, after) });
+}
+
+/** Validates a prop path/value pair. Returns undefined when not allowed. */
+function validate(node, path, value) {
+  if (path === 'name') return String(value).trim().slice(0, 80) || undefined;
+  if (path === 'visible') return typeof value === 'boolean' ? value : undefined;
+  if (/^transform\.(position|rotation|scale)\.[xyz]$/.test(path)) {
+    const n = value === '' || value === null ? NaN : Number(value);
+    return Number.isFinite(n) ? n : undefined;
+  }
+  const [group, key, extra] = path.split('.');
+  if (extra !== undefined || !Object.hasOwn(node.components, group) || !key) return undefined;
+  return coerce(`${group}.${key}`, value);
+}
+
+function setProp(id, path, value) {
+  const node = nodes.get(id);
+  if (!stopped() || !node) return false;
+  const clean = validate(node, path, value);
+  if (clean === undefined) return false;
+  const before = read(id, path);
+  write(id, path, clean);
+  recordChange(id, path, before, clean);
+  if (Forge.state.selectedId === id) populateInspector();
+  return true;
+}
+
+const rename = (id, name) => setProp(id, 'name', name);
+
+function addComponent(id, type) {
+  const node = nodes.get(id);
+  if (!stopped() || !node || !Object.hasOwn(COMPONENTS, type) || node.components[type]) return false;
+  const data = makeComponent(type);
+  const attach = () => { nodes.get(id).components[type] = clone(data); refresh(id, 'components'); };
+  const detach = () => { delete nodes.get(id).components[type]; refresh(id, 'components'); };
+  attach();
+  record({ undo: detach, redo: attach });
+  populateInspector();
+  return true;
+}
+
+/* ---------- Reparenting (keeps the node where it is on screen) ---------- */
+function localAfterMove(id, newParent) {
+  const node = nodes.get(id);
+  if (is2D(node.type)) {
+    const world = compose2D(parentWorld2D(id), node.transform);
+    const chain = newParent === null ? [] : [...ancestors(newParent), newParent];
+    const target = chain
+      .filter((a) => is2D(nodes.get(a).type))
+      .reduce((w, a) => compose2D(w, nodes.get(a).transform), IDENTITY_2D);
+    return toLocal2D(target, world, node.transform);
+  }
+  const object = Forge.sceneObjects.get(id);
+  const chain = newParent === null ? [] : [newParent, ...ancestors(newParent).reverse()];
+  const holder = Forge.sceneObjects.get(chain.find((a) => !is2D(nodes.get(a).type)));
+  object.updateWorldMatrix(true, false);
+  holder?.updateWorldMatrix(true, false);
+  const matrix = new THREE.Matrix4();
+  if (holder) matrix.copy(holder.matrixWorld).invert();
+  matrix.multiply(object.matrixWorld);
+
+  const p = new THREE.Vector3();
+  const q = new THREE.Quaternion();
+  const s = new THREE.Vector3();
+  matrix.decompose(p, q, s);
+  const e = new THREE.Euler().setFromQuaternion(q);
+  return {
+    position: { x: round(p.x), y: round(p.y), z: round(p.z) },
+    rotation: { x: round(deg(e.x)), y: round(deg(e.y)), z: round(deg(e.z)) },
+    scale: { x: round(s.x), y: round(s.y), z: round(s.z) },
+  };
+}
+
+function move(id, parentId, index, transform) {
+  const node = nodes.get(id);
+  const ids = subtree(id);
+  const selected = Forge.state.selectedId;
+  destroy(ids);
+  const old = siblingsOf(node.parentId);
+  old.splice(old.indexOf(id), 1);
+  node.parentId = parentId;
+  node.transform = clone(transform);
+  const target = siblingsOf(parentId);
+  target.splice(index ?? target.length, 0, id);
+  if (parentId !== null) nodes.get(parentId).expanded = true;
+  ids.forEach(build);
+  changed();
+  Forge.select(selected);
+}
+
+function reparent(id, parentId = null) {
+  const node = nodes.get(id);
+  if (!stopped() || !node || node.parentId === parentId) return false;
+  if (parentId !== null && (!nodes.has(parentId) || subtree(id).includes(parentId))) return false;
+  commitPending();
+  const from = { parentId: node.parentId, index: siblingsOf(node.parentId).indexOf(id), transform: clone(node.transform) };
+  const to = localAfterMove(id, parentId);
+  node.name = uniqueName(node.name, parentId);
+  move(id, parentId, undefined, to);
+  record({
+    undo: () => move(id, from.parentId, from.index, from.transform),
+    redo: () => move(id, parentId, undefined, to),
+  });
+  return true;
+}
+
+/* ---------- Serialization ---------- */
+function serialize() {
+  commitPending();
+  return { version: 1, nodes: orderedIds().map((id) => clone(nodes.get(id))) };
+}
+
+function clear() {
+  if (!stopped()) return false;
+  pending = null;
+  const ids = orderedIds();
+  destroy(ids);
+  nodes.clear();
+  roots = [];
+  undoStack.length = redoStack.length = 0;
+  updateHistoryButtons();
+  changed();
+  ids.forEach((id) => Forge.emit('node:removed', { id }));
+  return true;
+}
+
+/** Loads serialize() output. The current scene is untouched if the data is invalid. */
+function deserialize(data) {
+  if (!stopped() || data?.version !== 1 || !Array.isArray(data.nodes)) return false;
+  const incoming = new Map();
+  const top = [];
+
+  for (const raw of data.nodes) {
+    if (!raw || typeof raw.id !== 'string' || incoming.has(raw.id) || !Object.hasOwn(TYPES, raw.type)) return false;
+    const components = {};
+    for (const [name, value] of Object.entries(raw.components ?? {})) {
+      if (Object.hasOwn(COMPONENTS, name)) components[name] = makeComponent(name, value);
+    }
+    incoming.set(raw.id, {
+      id: raw.id,
+      name: String(raw.name || raw.type).slice(0, 80),
+      type: raw.type,
+      parentId: raw.parentId ?? null,
+      children: [],
+      visible: raw.visible !== false,
+      expanded: raw.expanded !== false,
+      transform: mergeTransform(defaultTransform(), raw.transform),
+      components,
+    });
+  }
+  for (const node of incoming.values()) {
+    if (node.parentId === null) top.push(node.id);
+    else if (incoming.has(node.parentId)) incoming.get(node.parentId).children.push(node.id);
+    else return false;
+  }
+  // Nodes in a parent cycle are unreachable from the top level
+  const reach = (id) => 1 + incoming.get(id).children.reduce((sum, c) => sum + reach(c), 0);
+  if (top.reduce((sum, id) => sum + reach(id), 0) !== incoming.size) return false;
+
+  clear();
+  incoming.forEach((node, id) => nodes.set(id, node));
+  roots = top;
+  orderedIds().forEach(build);
+  changed();
+  Forge.setDirty(false);
+  return true;
+}
+
+/* ========================================================================
+ * 7. SCENE TREE
+ * ===================================================================== */
+const itemFor = (id) => (id === null ? null : $(`li[data-node-id="${CSS.escape(id)}"]`, dom.tree));
+
+function renderTree() {
+  const template = $('#tpl-tree-node');
+  const hadFocus = dom.tree.contains(document.activeElement);
+  const selected = Forge.state.selectedId;
+  const query = dom.search.value.trim().toLowerCase();
+
+  const make = (id) => {
+    const node = nodes.get(id);
+    const li = template.content.firstElementChild.cloneNode(true);
+    li.dataset.nodeId = id;
+    li.dataset.nodeType = node.type;
+    li.setAttribute('aria-selected', String(id === selected));
+    $('.tree-label', li).textContent = node.name;
+    li.title = `${node.name} (${node.type})`;
+    $('.tree-visibility', li).setAttribute('aria-pressed', String(node.visible));
+
+    const group = $('ul', li);
+    let childMatch = false;
+    for (const child of node.children) {
+      const item = make(child);
+      childMatch ||= !item.hidden;
+      group.append(item);
+    }
+    // While searching, show matches and their ancestors, all expanded
+    li.hidden = query !== '' && !childMatch
+      && !`${node.name} ${node.type}`.toLowerCase().includes(query);
+    li.setAttribute('aria-expanded', String(query ? true : node.expanded));
+    return li;
+  };
+
+  dom.tree.replaceChildren(...roots.map(make));
+  const focusable = itemFor(selected) ?? dom.tree.firstElementChild;
+  if (focusable) focusable.tabIndex = 0;
+  if (hadFocus) focusable?.focus({ preventScroll: true });
+
+  $('#status-nodes').textContent = nodes.size;
+  renderBreadcrumbs();
+  updateButtons();
+}
+
+function renderSelection() {
+  const id = Forge.state.selectedId;
+  if (nodes.has(id)) {
+    let opened = false;
+    for (const a of ancestors(id)) {
+      opened ||= !nodes.get(a).expanded;
+      nodes.get(a).expanded = true;
+    }
+    if (opened) renderTree();
+  }
+  $$('li[data-node-id]', dom.tree).forEach((li) => {
+    const active = li.dataset.nodeId === id;
+    li.setAttribute('aria-selected', String(active));
+    li.tabIndex = active ? 0 : -1;
+  });
+  if (!itemFor(id) && dom.tree.firstElementChild) dom.tree.firstElementChild.tabIndex = 0;
+  itemFor(id)?.firstElementChild.scrollIntoView({ block: 'nearest' });
+  renderBreadcrumbs();
+  updateButtons();
+}
+
+function renderBreadcrumbs() {
+  const id = Forge.state.selectedId;
+  if (!nodes.has(id)) {
+    const li = document.createElement('li');
+    li.textContent = 'No selection';
+    li.setAttribute('aria-current', 'location');
+    dom.crumbs.replaceChildren(li);
+    return;
+  }
+  dom.crumbs.replaceChildren(...[...ancestors(id), id].map((n) => {
+    const li = document.createElement('li');
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.textContent = nodes.get(n).name;
+    button.dataset.nodeId = n;
+    if (n === id) button.setAttribute('aria-current', 'location');
+    li.append(button);
+    return li;
+  }));
+}
+
+function updateButtons() {
+  const disabled = !stopped() || !nodes.has(Forge.state.selectedId);
+  $$('[data-action="node.duplicate"], [data-action="node.delete"], [data-action="node.rename"]')
+    .forEach((b) => { b.disabled = disabled; });
+  $$('[data-target="modal-add-node"]').forEach((b) => { b.disabled = !stopped(); });
+}
+
+function startRename(id) {
+  if (!stopped()) return;
+  const li = itemFor(id);
+  const label = li && $(':scope > .tree-row > .tree-label', li);
+  if (!label) return;
+  const input = document.createElement('input');
+  input.type = 'text';
+  input.className = 'tree-label';
+  input.value = nodes.get(id).name;
+  input.setAttribute('aria-label', 'Node name');
+  li.draggable = false;
+  label.replaceWith(input);
+  input.focus();
+  input.select();
+
+  let done = false;
+  const finish = (save) => {
+    if (done) return;
+    done = true;
+    if (save) rename(id, input.value);
+    renderTree();
+    itemFor(id)?.focus();
+  };
+  input.addEventListener('keydown', (e) => {
+    e.stopPropagation();
+    if (e.key === 'Enter') finish(true);
+    if (e.key === 'Escape') finish(false);
+  });
+  input.addEventListener('blur', () => finish(true));
+}
+
+function toggleExpand(id, expanded = !nodes.get(id).expanded) {
+  nodes.get(id).expanded = expanded;
+  itemFor(id)?.setAttribute('aria-expanded', String(expanded));
+}
+
+function initTree() {
+  dom.tree.addEventListener('click', (e) => {
+    const li = e.target.closest('li[data-node-id]');
+    if (li && !e.target.closest('[data-action], input')) {
+      Forge.select(li.dataset.nodeId);
+      itemFor(li.dataset.nodeId)?.focus();
+    }
+  });
+  dom.tree.addEventListener('dblclick', (e) => {
+    const label = e.target.closest('.tree-label');
+    if (label) startRename(label.closest('li').dataset.nodeId);
+  });
+
+  dom.tree.addEventListener('keydown', (e) => {
+    const li = e.target.closest('li[data-node-id]');
+    if (!li || e.target !== li) return;
+    const id = li.dataset.nodeId;
+    const visible = $$('li[data-node-id]', dom.tree).filter((el) => el.offsetParent);
+    const at = visible.indexOf(li);
+    const go = (el) => {
+      if (!el) return;
+      Forge.select(el.dataset.nodeId);
+      itemFor(el.dataset.nodeId).focus();
+    };
+    const keys = {
+      ArrowUp: () => go(visible[at - 1]),
+      ArrowDown: () => go(visible[at + 1]),
+      ArrowRight: () => toggleExpand(id, true),
+      ArrowLeft: () => (nodes.get(id).expanded && nodes.get(id).children.length
+        ? toggleExpand(id, false)
+        : go(itemFor(nodes.get(id).parentId))),
+      Enter: () => Forge.select(id),
+      F2: () => startRename(id),
+    };
+    if (keys[e.key] && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      e.preventDefault();
+      keys[e.key]();
+    }
+  });
+
+  dom.search.addEventListener('input', renderTree);
+  $('#breadcrumbs').addEventListener('click', (e) => {
+    const button = e.target.closest('button[data-node-id]');
+    if (button) Forge.select(button.dataset.nodeId);
+  });
+
+  /* Context menu */
+  dom.tree.addEventListener('contextmenu', (e) => {
+    const li = e.target.closest('li[data-node-id]');
+    if (!li || e.target.closest('input')) return;
+    e.preventDefault();
+    Forge.select(li.dataset.nodeId);
+    updateButtons();
+    dom.menu.hidden = false;
+    const { width, height } = dom.menu.getBoundingClientRect();
+    dom.menu.style.setProperty('--x', `${Math.min(e.clientX, window.innerWidth - width - 4)}px`);
+    dom.menu.style.setProperty('--y', `${Math.min(e.clientY, window.innerHeight - height - 4)}px`);
+    $('button:not(:disabled)', dom.menu)?.focus();
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') dom.menu.hidden = true;
+  });
+  window.addEventListener('blur', () => { dom.menu.hidden = true; });
+
+  /* Drag and drop reparenting */
+  let dragged = null;
+  const clearHighlight = () => $$('.drop-target', dom.tree).forEach((el) => el.classList.remove('drop-target'));
+  const canDrop = (target) => dragged !== null && stopped()
+    && (target === null || !subtree(dragged).includes(target))
+    && nodes.get(dragged).parentId !== target;
+  const targetOf = (e) => e.target.closest('li[data-node-id]')?.dataset.nodeId ?? null;
+
+  dom.tree.addEventListener('dragstart', (e) => {
+    const li = e.target.closest('li[data-node-id]');
+    if (!li || !stopped()) { e.preventDefault(); return; }
+    dragged = li.dataset.nodeId;
+    e.dataTransfer.setData(DRAG_TYPE, dragged);
+    e.dataTransfer.effectAllowed = 'move';
+  });
+  dom.treeBody.addEventListener('dragover', (e) => {
+    if (!e.dataTransfer.types.includes(DRAG_TYPE)) return;
+    clearHighlight();
+    const target = targetOf(e);
+    if (!canDrop(target)) return;
+    e.preventDefault();
+    itemFor(target)?.classList.add('drop-target');
+  });
+  dom.treeBody.addEventListener('dragleave', (e) => {
+    if (!dom.treeBody.contains(e.relatedTarget)) clearHighlight();
+  });
+  dom.treeBody.addEventListener('drop', (e) => {
+    if (!e.dataTransfer.types.includes(DRAG_TYPE)) return;
+    e.preventDefault();
+    clearHighlight();
+    const target = targetOf(e);
+    if (canDrop(target)) reparent(dragged, target);
+    dragged = null;
+  });
+  dom.tree.addEventListener('dragend', () => { dragged = null; clearHighlight(); });
+}
+
+/* ========================================================================
+ * 8. INSPECTOR
+ * ===================================================================== */
+let pending = null;  // a field edit in progress: { id, path, before }
+
+function commitPending() {
+  if (!pending) return;
+  const { id, path, before } = pending;
+  pending = null;
+  if (nodes.has(id)) recordChange(id, path, before, read(id, path));
+}
+
+function setField(field, value) {
+  if (field.type === 'checkbox') {
+    field.checked = Boolean(value);
+    return;
+  }
+  const text = value === null || value === undefined ? '' : String(value);
+  // Keep asset references that no module has listed as an option yet
+  if (field.tagName === 'SELECT' && ![...field.options].some((o) => o.value === text)) {
+    field.add(new Option(text, text));
+  }
+  field.value = text;
+}
+
+/** @param {boolean} keepFocused  don't overwrite the field being typed in */
+function populateInspector(keepFocused = false) {
+  const node = nodes.get(Forge.state.selectedId);
+  dom.form.hidden = !node;
+  $('#inspector-empty').hidden = Boolean(node);
+  if (!node) return;
+
+  $('#inspector-type').textContent = node.type;
+  $$('[data-component]', dom.form).forEach((section) => {
+    const name = section.dataset.component;
+    section.hidden = name !== 'transform' && !node.components[name];
+  });
+
+  for (const field of $$('[data-prop]', dom.form)) {
+    const path = field.dataset.prop;
+    const group = path.split('.')[0];
+    if (!['name', 'visible', 'transform'].includes(group) && !node.components[group]) continue;
+    if (keepFocused && field === document.activeElement) continue;
+    setField(field, read(node.id, path));
+  }
+
+  // Material fields that don't apply to this kind of node
+  for (const field of $$('[data-prop^="material."]', dom.form)) {
+    const key = field.dataset.prop.split('.')[1];
+    const irrelevant = (isLight(node.type) && key !== 'color')
+      || (is2D(node.type) && (key === 'metalness' || key === 'roughness'));
+    field.closest('label').hidden = irrelevant;
+  }
+
+  $$('input, select, button', dom.form).forEach((el) => { el.disabled = !stopped(); });
+}
+
+function initInspector() {
+  const onEdit = (e) => {
+    const field = e.target.closest('[data-prop]');
+    const node = nodes.get(Forge.state.selectedId);
+    if (!field || !node || !stopped()) return;
+    const path = field.dataset.prop;
+    const value = validate(node, path, field.type === 'checkbox' ? field.checked : field.value);
+    if (value === undefined) return;  // half-typed number or empty name
+
+    if (pending && (pending.id !== node.id || pending.path !== path)) commitPending();
+    pending ??= { id: node.id, path, before: read(node.id, path) };
+    if (read(node.id, path) !== value) {
+      write(node.id, path, value);
+      Forge.setDirty();
+    }
+  };
+  dom.form.addEventListener('input', onEdit);
+  dom.form.addEventListener('change', (e) => {
+    onEdit(e);
+    commitPending();
+    populateInspector();  // normalise clamped or rejected input
+  });
+}
+
+/* ========================================================================
+ * 9. MODALS AND ACTIONS
+ * ===================================================================== */
+function filterCatalog() {
+  const query = dom.addSearch.value.trim().toLowerCase();
+  let matches = 0;
+  for (const button of $$('[data-node-type]', dom.addModal)) {
+    button.hidden = !button.textContent.toLowerCase().includes(query);
+    if (!button.hidden) matches++;
+  }
+  $('#node-search-empty').hidden = matches > 0;
+}
+
+function initActions() {
+  dom.addSearch.addEventListener('input', filterCatalog);
+  dom.addSearch.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter') return;
+    e.preventDefault();
+    $('[data-node-type]:not([hidden])', dom.addModal)?.click();
+  });
+  dom.addModal.addEventListener('close', () => {
+    dom.addSearch.value = '';
+    filterCatalog();
+  });
+
+  Forge.on('action:node.create', ({ data }) => {
+    const type = data.nodeType;
+    const parentId = nodes.has(Forge.state.selectedId) ? Forge.state.selectedId : null;
+    const transform = is2D(type) && parentId === null
+      ? { position: { x: Math.round(Forge.camera2D.x), y: Math.round(Forge.camera2D.y) } }
+      : undefined;
+    dom.addModal.close();
+    // Show the viewport the new node lives in
+    if (is2D(type)) Forge.setMode('2d');
+    else if (!type.startsWith('AudioStreamPlayer') && Forge.three.renderer) Forge.setMode('3d');
+    create(type, { parentId, transform, select: true });
+  });
+
+  Forge.on('action:node.delete', () => remove(Forge.state.selectedId));
+  Forge.on('action:node.duplicate', () => duplicate(Forge.state.selectedId));
+  Forge.on('action:node.rename', () => startRename(Forge.state.selectedId));
+  Forge.on('action:node.expand', ({ el }) => toggleExpand(el.closest('li').dataset.nodeId));
+  Forge.on('action:node.visibility', ({ el }) => {
+    const id = el.closest('li').dataset.nodeId;
+    setProp(id, 'visible', !nodes.get(id).visible);
+  });
+
+  Forge.on('action:component.add', ({ data }) => {
+    dom.componentModal.close();
+    if (!addComponent(Forge.state.selectedId, data.componentType)) {
+      Forge.toast('This node already has that component', 'warn');
+    }
+  });
+  Forge.on('action:script.detach', () => setProp(Forge.state.selectedId, 'script.id', null));
+}
+
+/* ========================================================================
+ * 10. ENGINE EVENTS AND BOOT
+ * ===================================================================== */
+/** Reads the live view back into node data (gizmo or 2D drag). */
+function pullTransform(id) {
+  const node = nodes.get(id);
+  if (!node) return;
+  if (is2D(node.type)) {
+    const view = Forge.nodes2D.get(id);
+    node.transform = toLocal2D(parentWorld2D(id), view, node.transform);
+    subtree(id).slice(1).filter((n) => is2D(nodes.get(n).type)).forEach(sync2D);
+  } else {
+    const o = Forge.sceneObjects.get(id);
+    for (const axis of AXES) {
+      node.transform.position[axis] = round(o.position[axis]);
+      node.transform.rotation[axis] = round(deg(o.rotation[axis]));
+      node.transform.scale[axis] = round(o.scale[axis]);
+    }
+  }
+}
+
+/** Converts engine.js's "before" transform into node-data form. */
+function beforeToData(id, mode, before) {
+  const node = nodes.get(id);
+  if (mode === '2d') return toLocal2D(parentWorld2D(id), before, node.transform);
+  const t = defaultTransform();
+  for (const axis of AXES) {
+    t.position[axis] = round(before.position[axis]);
+    t.rotation[axis] = round(deg(before.rotation[axis]));
+    t.scale[axis] = round(before.scale[axis]);
+  }
+  return t;
+}
+
+let editorCamera2D = null;
+
+function initEngineEvents() {
+  Forge.on('selection:change', () => {
+    commitPending();
+    renderSelection();
+    populateInspector();
+  });
+
+  Forge.on('transform:change', ({ id }) => {
+    pullTransform(id);
+    if (id === Forge.state.selectedId) populateInspector(true);
+  });
+  Forge.on('transform:commit', ({ id, mode, before }) => {
+    if (!nodes.has(id)) return;
+    pullTransform(id);
+    recordChange(id, 'transform', beforeToData(id, mode, before), clone(nodes.get(id).transform));
+    populateInspector(true);
+  });
+
+  Forge.on('history:undo', () => step(undoStack, redoStack, 'undo'));
+  Forge.on('history:redo', () => step(redoStack, undoStack, 'redo'));
+
+  Forge.on('play:start', ({ resumed }) => {
+    commitPending();
+    updateButtons();
+    populateInspector();
+    if (resumed) return;
+    const first = (type) => orderedIds().find((id) => nodes.get(id).type === type && isShown(id));
+    const camera3D = Forge.sceneObjects.get(first('Camera3D'));
+    Forge.three.gameCamera = camera3D?.children.find((c) => c.isPerspectiveCamera) ?? null;
+    const camera2D = Forge.nodes2D.get(first('Camera2D'));
+    if (camera2D) {
+      editorCamera2D = { ...Forge.camera2D };
+      Object.assign(Forge.camera2D, { x: camera2D.x, y: camera2D.y, zoom: 1 });
+    }
+  });
+  Forge.on('play:pause', () => { updateButtons(); populateInspector(); });
+  Forge.on('play:stop', () => {
+    Forge.three.gameCamera = null;
+    if (editorCamera2D) Object.assign(Forge.camera2D, editorCamera2D);
+    editorCamera2D = null;
+    // engine.js restores transforms after this event; re-enable the UI once it has
+    queueMicrotask(() => { updateButtons(); populateInspector(); });
+  });
+}
+
+Forge.nodes = {
+  create, remove, duplicate, rename, reparent, setProp, addComponent,
+  serialize, deserialize, clear,
+  types: Object.freeze(Object.keys(TYPES)),
+  get: (id) => (nodes.has(id) ? clone(nodes.get(id)) : null),
+  getAll: () => orderedIds().map((id) => clone(nodes.get(id))),
+};
+
+initTree();
+initInspector();
+initActions();
+initEngineEvents();
+renderTree();
+updateHistoryButtons();
