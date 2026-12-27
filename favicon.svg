@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+<defs>
+  <linearGradient id="face" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#6c8cff"/><stop offset="1" stop-color="#3b5bdb"/></linearGradient>
+  <linearGradient id="steel" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#f8fafc"/><stop offset="1" stop-color="#94a3b8"/></linearGradient>
+</defs>
+  <!-- Hexagonal core: bevelled frame, lit from top left -->
+  <path d="M32.00 5.50L54.95 18.75L54.95 45.25L32.00 58.50L9.05 45.25L9.05 18.75Z" fill="#111a33"/>
+  <path d="M32.00 1.00L58.85 16.50L54.95 18.75L32.00 5.50Z" fill="#8ea6ff"/>
+  <path d="M58.85 16.50L58.85 47.50L54.95 45.25L54.95 18.75Z" fill="#3b5bdb"/>
+  <path d="M58.85 47.50L32.00 63.00L32.00 58.50L54.95 45.25Z" fill="#27409f"/>
+  <path d="M32.00 63.00L5.15 47.50L9.05 45.25L32.00 58.50Z" fill="#324cbb"/>
+  <path d="M5.15 47.50L5.15 16.50L9.05 18.75L9.05 45.25Z" fill="#6c8cff"/>
+  <path d="M5.15 16.50L32.00 1.00L32.00 5.50L9.05 18.75Z" fill="#c7d5f5"/>
+  <!-- 3D world axes: the hidden edges of an isometric cube -->
+  <path d="M32 32L32.00 5.50M32 32L54.95 45.25M32 32L9.05 45.25" stroke="#38bdf8" stroke-opacity=".35" stroke-width=".7"/>
+  <!-- Forged anvil: side, top and end faces, then front face -->
+  <path d="M18.26 40.71L27.38 37.25L31.91 33.30L25.05 34.78Z" fill="url(#steel)" stroke="url(#steel)" stroke-width=".25" stroke-linejoin="round"/>
+  <path d="M10.00 17.55L21.26 20.75L28.05 14.82L11.36 16.37Z" fill="url(#steel)" stroke="url(#steel)" stroke-width=".25" stroke-linejoin="round"/>
+  <path d="M36.36 34.99L37.36 39.31L41.89 35.36L40.89 31.04Z" fill="#27409f" stroke="#27409f" stroke-width=".25" stroke-linejoin="round"/>
+  <path d="M37.36 39.31L44.21 46.06L51.01 40.14L41.89 35.36Z" fill="url(#steel)" stroke="url(#steel)" stroke-width=".25" stroke-linejoin="round"/>
+  <path d="M44.21 46.06L44.21 50.18L51.01 44.25L51.01 40.14Z" fill="#27409f" stroke="#27409f" stroke-width=".25" stroke-linejoin="round"/>
+  <path d="M21.26 20.75L47.21 26.10L54.00 20.17L28.05 14.82Z" fill="url(#steel)" stroke="url(#steel)" stroke-width=".25" stroke-linejoin="round"/>
+  <path d="M47.21 26.10L47.21 33.30L54.00 27.38L54.00 20.17Z" fill="#27409f" stroke="#27409f" stroke-width=".25" stroke-linejoin="round"/>
+  <path d="M10.00 17.55L21.26 20.75L47.21 26.10L47.21 33.30L39.22 32.69L36.36 34.99L37.36 39.31L44.21 46.06L44.21 50.18L35.23 48.33L32.24 45.14L28.24 44.31L25.25 46.27L18.26 44.83L18.26 40.71L27.38 37.25L28.38 33.34L22.26 29.19L14.27 25.48Z" fill="url(#face)"/>
+  <path d="M10.00 17.55L21.26 20.75L47.21 26.10" fill="none" stroke="#e2e8f0" stroke-width=".8" stroke-linejoin="round"/>
+</svg>
