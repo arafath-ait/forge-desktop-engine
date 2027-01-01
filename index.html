@@ -1,0 +1,805 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <meta name="description" content="Forge Desktop Engine: a 2D and 3D AI game engine in the browser.">
+  <title>Forge Desktop Engine</title>
+  <link rel="icon" type="image/svg+xml" href="favicon.svg">
+  <link rel="stylesheet" href="style.css">
+
+  <!--
+    Dependencies. "three/addons/" covers:
+      three/addons/controls/OrbitControls.js
+      three/addons/controls/TransformControls.js
+      three/addons/loaders/GLTFLoader.js
+      three/addons/exporters/GLTFExporter.js
+    JSZip is used by project.js for ZIP export.
+  -->
+  <script type="importmap">
+  {
+    "imports": {
+      "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+      "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/",
+      "cannon-es": "https://cdn.jsdelivr.net/npm/cannon-es@0.20.0/dist/cannon-es.js",
+      "jszip": "https://cdn.jsdelivr.net/npm/jszip@3.10.1/+esm"
+    }
+  }
+  </script>
+</head>
+
+<!--
+  HOOK CONTRACT (for style.css and js/*.js)
+    id                unique element lookup
+    data-action       commands, handled by one delegated click listener ("group.verb")
+    data-resizer      draggable panel splitters
+    data-prop         two-way Inspector bindings (path on the selected node)
+    data-component    Inspector sections shown per component
+    data-shortcut     keyboard shortcut for the element
+    <template>        markup cloned by JS; never build these with innerHTML
+-->
+<body data-mode="3d" data-play-state="stopped" data-tool="move">
+  <!-- Splash: CSS-only, so it always clears after 2 seconds -->
+  <div id="splash" aria-hidden="true"><img src="logo-full.svg" alt=""></div>
+
+  <!-- ================= ICON SPRITE ================= -->
+  <svg width="0" height="0" style="position:absolute" aria-hidden="true" focusable="false">
+    <symbol id="i-logo" viewBox="0 0 24 24"><path fill="currentColor" d="M3 7h12v2h6c-1 3-3 4-6 4l1 4h2v3H6v-3h2l1-4C6 13 4 11 3 7z"/></symbol>
+    <symbol id="i-new" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" d="M6 3h8l4 4v14H6zM12 10v7M8.5 13.5h7"/></symbol>
+    <symbol id="i-open" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" d="M3 6h6l2 2h10v11H3z"/></symbol>
+    <symbol id="i-save" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" d="M4 4h13l3 3v13H4zM8 4v5h7V4M8 20v-6h8v6"/></symbol>
+    <symbol id="i-export" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" d="M12 15V3m-4 4 4-4 4 4M5 13v8h14v-8"/></symbol>
+    <symbol id="i-download" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" d="M12 3v12m-4-4 4 4 4-4M4 21h16"/></symbol>
+    <symbol id="i-move" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" d="M12 2v20M2 12h20M9 5l3-3 3 3M9 19l3 3 3-3M5 9l-3 3 3 3M19 9l3 3-3 3"/></symbol>
+    <symbol id="i-rotate" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" d="M20 12a8 8 0 1 1-3-6.2M17 2v4h-4"/></symbol>
+    <symbol id="i-scale" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" d="M4 14h6v6H4zM10 14 20 4M14 4h6v6"/></symbol>
+    <symbol id="i-undo" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" d="M9 7 4 12l5 5M4 12h11a5 5 0 0 1 0 10"/></symbol>
+    <symbol id="i-redo" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" d="m15 7 5 5-5 5m5-5H9a5 5 0 0 0 0 10"/></symbol>
+    <symbol id="i-snap" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" d="M6 3v9a6 6 0 0 0 12 0V3M6 7h4M14 7h4M10 3v9a2 2 0 0 0 4 0V3"/></symbol>
+    <symbol id="i-play" viewBox="0 0 24 24"><path fill="currentColor" d="M7 4v16l13-8z"/></symbol>
+    <symbol id="i-pause" viewBox="0 0 24 24"><path fill="currentColor" d="M6 4h4v16H6zM14 4h4v16h-4z"/></symbol>
+    <symbol id="i-stop" viewBox="0 0 24 24"><path fill="currentColor" d="M5 5h14v14H5z"/></symbol>
+    <symbol id="i-plus" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" d="M12 5v14M5 12h14"/></symbol>
+    <symbol id="i-copy" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" d="M9 9h11v11H9zM15 9V4H4v11h5"/></symbol>
+    <symbol id="i-trash" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/></symbol>
+    <symbol id="i-ai" viewBox="0 0 24 24"><path fill="currentColor" d="m12 2 2.2 6.8L21 11l-6.8 2.2L12 20l-2.2-6.8L3 11l6.8-2.2z"/></symbol>
+    <symbol id="i-settings" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" d="M4 7h10m4 0h2M4 17h2m4 0h10M14 4h4v6h-4zM6 14h4v6H6z"/></symbol>
+    <symbol id="i-close" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" d="m6 6 12 12M18 6 6 18"/></symbol>
+  </svg>
+
+  <a class="skip-link" href="#viewport">Skip to viewport</a>
+
+  <div id="app" class="ide">
+
+    <!-- ================= TOP BAR ================= -->
+    <header id="topbar" class="topbar glass">
+      <div class="topbar-row topbar-menu">
+        <div class="brand">
+          <img class="brand-icon" src="favicon.svg" width="20" height="20" alt="">
+          <h1 class="brand-name">Forge Desktop Engine</h1>
+        </div>
+
+        <nav class="file-actions" aria-label="File actions">
+          <button type="button" class="btn" data-action="file.new" data-shortcut="Ctrl+Alt+N" aria-keyshortcuts="Control+Alt+N">
+            <svg class="icon" width="16" height="16" aria-hidden="true"><use href="#i-new"/></svg> New
+          </button>
+          <button type="button" class="btn" data-action="file.open" data-shortcut="Ctrl+O" aria-keyshortcuts="Control+O">
+            <svg class="icon" width="16" height="16" aria-hidden="true"><use href="#i-open"/></svg> Open .forge
+          </button>
+          <button type="button" class="btn" data-action="file.save" data-shortcut="Ctrl+S" aria-keyshortcuts="Control+S">
+            <svg class="icon" width="16" height="16" aria-hidden="true"><use href="#i-save"/></svg> Save .forge
+          </button>
+          <button type="button" class="btn" data-action="modal.open" data-target="modal-export">
+            <svg class="icon" width="16" height="16" aria-hidden="true"><use href="#i-export"/></svg> Export .html
+          </button>
+          <button type="button" class="btn" data-action="file.download-zip">
+            <svg class="icon" width="16" height="16" aria-hidden="true"><use href="#i-download"/></svg> Download Engine .zip
+          </button>
+          <input type="file" id="input-open-project" accept=".forge,application/json" hidden>
+        </nav>
+
+        <div class="topbar-right">
+          <button type="button" id="btn-ai-toggle" class="pill" data-action="ai.toggle" aria-pressed="false" aria-controls="ai-panel">
+            <svg class="icon" width="16" height="16" aria-hidden="true"><use href="#i-ai"/></svg> AI Agent
+          </button>
+          <button type="button" class="btn" data-action="modal.open" data-target="modal-settings" aria-haspopup="dialog">
+            <svg class="icon" width="16" height="16" aria-hidden="true"><use href="#i-settings"/></svg> Settings
+          </button>
+          <button type="button" id="api-status" class="pill api-status" data-action="modal.open" data-target="modal-api" data-status="disconnected" aria-haspopup="dialog">
+            <span class="status-dot" aria-hidden="true"></span>
+            <span id="api-status-text">API: Not connected</span>
+          </button>
+        </div>
+      </div>
+
+      <div class="topbar-row topbar-toolbar">
+        <div class="toolbar-left">
+          <div class="segmented" role="group" aria-label="Editor mode">
+            <button type="button" data-action="mode.set" data-mode-value="2d" aria-pressed="false">2D</button>
+            <button type="button" data-action="mode.set" data-mode-value="3d" aria-pressed="true">3D</button>
+          </div>
+
+          <div class="tool-group" role="group" aria-label="Transform gizmo">
+            <button type="button" class="tool" data-action="tool.set" data-tool-value="move" data-shortcut="W" aria-pressed="true" title="Move (W)" aria-label="Move">
+              <svg class="icon" width="16" height="16" aria-hidden="true"><use href="#i-move"/></svg>
+            </button>
+            <button type="button" class="tool" data-action="tool.set" data-tool-value="rotate" data-shortcut="E" aria-pressed="false" title="Rotate (E)" aria-label="Rotate">
+              <svg class="icon" width="16" height="16" aria-hidden="true"><use href="#i-rotate"/></svg>
+            </button>
+            <button type="button" class="tool" data-action="tool.set" data-tool-value="scale" data-shortcut="R" aria-pressed="false" title="Scale (R)" aria-label="Scale">
+              <svg class="icon" width="16" height="16" aria-hidden="true"><use href="#i-scale"/></svg>
+            </button>
+          </div>
+
+          <div class="tool-group" role="group" aria-label="History and snapping">
+            <button type="button" id="btn-undo" class="tool" data-action="history.undo" data-shortcut="Ctrl+Z" title="Undo (Ctrl+Z)" aria-label="Undo" disabled>
+              <svg class="icon" width="16" height="16" aria-hidden="true"><use href="#i-undo"/></svg>
+            </button>
+            <button type="button" id="btn-redo" class="tool" data-action="history.redo" data-shortcut="Ctrl+Shift+Z" title="Redo (Ctrl+Shift+Z)" aria-label="Redo" disabled>
+              <svg class="icon" width="16" height="16" aria-hidden="true"><use href="#i-redo"/></svg>
+            </button>
+            <button type="button" id="btn-snap" class="tool" data-action="tool.snap" aria-pressed="false" title="Snap to Grid">
+              <svg class="icon" width="16" height="16" aria-hidden="true"><use href="#i-snap"/></svg> Snap
+            </button>
+            <label class="snap-size">
+              <span class="sr-only">Snap step</span>
+              <input type="number" id="input-snap-size" value="1" min="0.05" step="0.05">
+            </label>
+          </div>
+        </div>
+
+        <div class="play-controls" role="group" aria-label="Play controls">
+          <button type="button" id="btn-play" class="play-btn" data-action="game.play" data-shortcut="F5">
+            <svg class="icon" width="16" height="16" aria-hidden="true"><use href="#i-play"/></svg> Play
+          </button>
+          <button type="button" id="btn-pause" class="play-btn" data-action="game.pause" data-shortcut="F7" disabled>
+            <svg class="icon" width="16" height="16" aria-hidden="true"><use href="#i-pause"/></svg> Pause
+          </button>
+          <button type="button" id="btn-stop" class="play-btn" data-action="game.stop" data-shortcut="F8" disabled>
+            <svg class="icon" width="16" height="16" aria-hidden="true"><use href="#i-stop"/></svg> Stop
+          </button>
+        </div>
+
+        <div class="toolbar-right">
+          
+        </div>
+      </div>
+    </header>
+
+    <!-- ================= MAIN WORKSPACE ================= -->
+    <div id="workspace" class="workspace">
+
+      <!-- ---------- LEFT DOCK ---------- -->
+      <aside id="dock-left" class="dock dock-left" aria-label="Scene and assets">
+
+        <section id="scene-panel" class="panel scene-panel" aria-labelledby="scene-title">
+          <header class="panel-header">
+            <h2 id="scene-title">Scene</h2>
+            <div class="panel-actions">
+              <button type="button" class="tool" data-action="modal.open" data-target="modal-add-node" data-shortcut="Ctrl+A" aria-haspopup="dialog">
+                <svg class="icon" width="16" height="16" aria-hidden="true"><use href="#i-plus"/></svg> Add GameObject
+              </button>
+              <button type="button" class="tool" data-action="node.duplicate" data-shortcut="Ctrl+D" title="Duplicate (Ctrl+D)" aria-label="Duplicate node" disabled>
+                <svg class="icon" width="16" height="16" aria-hidden="true"><use href="#i-copy"/></svg>
+              </button>
+              <button type="button" class="tool" data-action="node.delete" data-shortcut="Delete" title="Delete (Del)" aria-label="Delete node" disabled>
+                <svg class="icon" width="16" height="16" aria-hidden="true"><use href="#i-trash"/></svg>
+              </button>
+            </div>
+          </header>
+          <input type="search" id="input-scene-search" class="search" placeholder="Filter objects…" aria-label="Filter scene nodes">
+          <div class="panel-body">
+            <ul id="scene-tree" class="tree" role="tree" aria-label="Scene hierarchy"></ul>
+            <p id="scene-empty" class="empty-state">No nodes yet. Use “Add GameObject” to start.</p>
+          </div>
+        </section>
+
+        <div class="resizer resizer-h" data-resizer="dock-split" role="separator" aria-orientation="horizontal" aria-label="Resize scene and asset panels" tabindex="0"></div>
+
+        <section id="asset-panel" class="panel asset-panel" aria-labelledby="asset-title">
+          <header class="panel-header">
+            <h2 id="asset-title">Assets</h2>
+            <div class="panel-actions">
+              <button type="button" class="tool" data-action="asset.new-folder">New Folder</button>
+              <button type="button" class="tool" data-action="asset.delete" disabled aria-label="Delete asset">
+                <svg class="icon" width="16" height="16" aria-hidden="true"><use href="#i-trash"/></svg>
+              </button>
+            </div>
+          </header>
+          <nav id="asset-path" class="breadcrumbs" aria-label="Asset folder path">
+            <ol><li><button type="button" data-action="asset.cd" data-path="res://" aria-current="location">res://</button></li></ol>
+          </nav>
+          <label id="asset-dropzone" class="dropzone" for="input-assets">
+            <strong>Drop files here</strong> or click to browse
+            <small>GLB · GLTF · PNG · SVG · JPG · MP3 · WAV · JSON</small>
+          </label>
+          <input type="file" id="input-assets" class="sr-only" multiple accept=".glb,.gltf,.png,.svg,.jpg,.jpeg,.mp3,.wav,.json">
+          <div class="panel-body">
+            <ul id="asset-grid" class="asset-grid" role="listbox" aria-label="Assets"></ul>
+          </div>
+        </section>
+      </aside>
+
+      <div class="resizer resizer-v" data-resizer="left" role="separator" aria-orientation="vertical" aria-label="Resize left dock" tabindex="0"></div>
+
+      <!-- ---------- CENTER ---------- -->
+      <main id="center" class="center">
+
+        <section id="viewport" class="viewport" aria-label="Viewport" tabindex="-1">
+          <div class="viewport-bar">
+            <nav id="breadcrumbs" class="breadcrumbs" aria-label="Selected node path">
+              <ol><li aria-current="location">No selection</li></ol>
+            </nav>
+            <div class="viewport-toggles" role="group" aria-label="Viewport overlays">
+              <button type="button" data-action="view.toggle" data-overlay="grid" aria-pressed="true">Grid</button>
+              <button type="button" data-action="view.toggle" data-overlay="wireframe" aria-pressed="false">Wireframe</button>
+              <button type="button" data-action="view.toggle" data-overlay="colliders" aria-pressed="false">Colliders</button>
+              <button type="button" data-action="view.toggle" data-overlay="stats" aria-pressed="true">Stats</button>
+              <button type="button" data-action="tool.terrain">Sculpt</button>
+              <button type="button" data-action="tool.road">Road</button>
+              <button type="button" data-action="view.focus" data-shortcut="Shift+F" title="Focus selection (Shift+F). F is fullscreen.">Focus</button>
+            </div>
+          </div>
+
+          <div id="play-bar" class="play-bar glass">
+            <button type="button" data-action="game.stop">■ Stop</button>
+            <button type="button" data-action="game.pause" data-play-toggle>⏸ Pause</button>
+            <label>Quality <select class="quality-select"><option value="low">Low</option><option value="medium">Medium</option><option value="high">High</option></select></label>
+          </div>
+          <div id="viewport-stage" class="viewport-stage">
+            <canvas id="view-gizmo" class="view-gizmo" width="192" height="192" title="Drag to orbit. Click X, Y or Z to snap." aria-label="View orientation"></canvas>
+            <label class="frame-picker glass">Game window <select id="aspect-2d"><option value="16:9">16:9</option><option value="9:16">9:16</option></select></label>
+            <canvas id="canvas-3d" data-view="3d" aria-label="3D scene view" tabindex="0"></canvas>
+            <canvas id="canvas-2d" data-view="2d" aria-label="2D scene view" tabindex="0" hidden></canvas>
+            <output id="viewport-stats" class="viewport-stats glass" aria-label="Performance stats">
+              <span>FPS <b id="stat-fps">0</b></span>
+              <span>Draw calls <b id="stat-calls">0</b></span>
+              <span>Triangles <b id="stat-tris">0</b></span>
+              <span>Camera <b id="stat-camera">0, 0, 0</b></span>
+            </output>
+            <div id="play-banner" class="play-banner" role="status" hidden>Play mode: changes reset on Stop</div>
+          </div>
+        </section>
+
+        <div class="resizer resizer-h" data-resizer="bottom" role="separator" aria-orientation="horizontal" aria-label="Resize bottom panel" tabindex="0"></div>
+
+        <section id="bottom-panel" class="bottom-panel" aria-label="Script editor and console">
+          <div class="tabs" role="tablist" aria-label="Bottom panel">
+            <button type="button" role="tab" id="tab-code" data-action="tab.select" aria-controls="panel-code" aria-selected="true">Code Editor</button>
+            <button type="button" role="tab" id="tab-console" data-action="tab.select" aria-controls="panel-console" aria-selected="false" tabindex="-1">
+              Output Console <span id="console-badge" class="badge" hidden>0</span>
+            </button>
+          </div>
+
+          <div id="panel-code" class="tab-panel" role="tabpanel" aria-labelledby="tab-code">
+            <div class="editor-toolbar">
+              <label>Script
+                <select id="select-script"><option value="">No script attached</option></select>
+              </label>
+              <button type="button" data-action="script.new">New Script</button>
+              <button type="button" data-action="script.validate" data-shortcut="Ctrl+Shift+B">Validate</button>
+              <button type="button" data-action="script.run" data-shortcut="Ctrl+Enter">Run</button>
+              <span id="editor-cursor" class="editor-cursor">Ln 1, Col 1</span>
+            </div>
+            <div id="code-editor" class="code-editor">
+              <pre id="code-gutter" class="code-gutter" aria-hidden="true">1</pre>
+              <div class="code-area">
+                <!-- Mirror layer behind the textarea, used for error line highlights -->
+                <pre id="code-highlight" class="code-highlight" aria-hidden="true"><code></code></pre>
+                <textarea id="code-input" class="code-input" aria-label="Script source" aria-describedby="error-bar" spellcheck="false" autocomplete="off" autocapitalize="off" wrap="off"></textarea>
+              </div>
+              <div id="error-marks" class="error-marks" aria-hidden="true"></div>
+            </div>
+            <div id="error-bar" class="error-bar" data-state="idle" role="status" aria-live="polite">
+              <span class="status-dot" aria-hidden="true"></span>
+              <span id="error-message">Not validated yet</span>
+              <button type="button" id="btn-goto-error" data-action="script.goto-error" hidden>Go to line</button>
+            </div>
+          </div>
+
+          <div id="panel-console" class="tab-panel" role="tabpanel" aria-labelledby="tab-console" hidden>
+            <div class="console-toolbar">
+              <div class="filter-pills" role="group" aria-label="Log filters">
+                <button type="button" class="pill" data-action="console.filter" data-level="log" aria-pressed="true">Logs <span data-count="log">0</span></button>
+                <button type="button" class="pill" data-action="console.filter" data-level="warn" aria-pressed="true">Warnings <span data-count="warn">0</span></button>
+                <button type="button" class="pill" data-action="console.filter" data-level="error" aria-pressed="true">Errors <span data-count="error">0</span></button>
+              </div>
+              <button type="button" data-action="console.clear">Clear</button>
+            </div>
+            <ol id="console-output" class="console-output" role="log" aria-label="Console output"></ol>
+          </div>
+        </section>
+      </main>
+
+      <div class="resizer resizer-v" data-resizer="right" role="separator" aria-orientation="vertical" aria-label="Resize right dock" tabindex="0"></div>
+
+      <!-- ---------- RIGHT DOCK ---------- -->
+      <aside id="dock-right" class="dock dock-right" aria-label="Inspector">
+
+        <section id="inspector-panel" class="panel inspector-panel" aria-labelledby="inspector-title">
+          <header class="panel-header"><h2 id="inspector-title">Inspector</h2></header>
+          <div class="panel-body">
+            <p id="inspector-empty" class="empty-state">Select a GameObject to edit its components.</p>
+
+            <form id="inspector-form" autocomplete="off" hidden>
+              <label class="field">Name <input type="text" data-prop="name"></label>
+              <p class="node-type">GameObject: <output id="inspector-type"></output></p>
+              <label class="field-check"><input type="checkbox" data-prop="visible" checked> Visible</label>
+
+              <details class="component" data-component="transform" open>
+                <summary>Transform</summary>
+                <fieldset class="vector"><legend>Position</legend>
+                  <label data-axis="x">X <input type="number" step="0.1" data-prop="transform.position.x" value="0"></label>
+                  <label data-axis="y">Y <input type="number" step="0.1" data-prop="transform.position.y" value="0"></label>
+                  <label data-axis="z">Z <input type="number" step="0.1" data-prop="transform.position.z" value="0"></label>
+                </fieldset>
+                <fieldset class="vector"><legend>Rotation (degrees)</legend>
+                  <label data-axis="x">X <input type="number" step="1" data-prop="transform.rotation.x" value="0"></label>
+                  <label data-axis="y">Y <input type="number" step="1" data-prop="transform.rotation.y" value="0"></label>
+                  <label data-axis="z">Z <input type="number" step="1" data-prop="transform.rotation.z" value="0"></label>
+                </fieldset>
+                <fieldset class="vector"><legend>Scale</legend>
+                  <label data-axis="x">X <input type="number" step="0.1" data-prop="transform.scale.x" value="1"></label>
+                  <label data-axis="y">Y <input type="number" step="0.1" data-prop="transform.scale.y" value="1"></label>
+                  <label data-axis="z">Z <input type="number" step="0.1" data-prop="transform.scale.z" value="1"></label>
+                </fieldset>
+              </details>
+
+              <details class="component" data-component="physics">
+                <summary>Physics / Collider</summary>
+                <label class="field">Body type
+                  <select data-prop="physics.body"><option value="none">None</option><option value="static">Static</option><option value="dynamic">Dynamic</option><option value="kinematic">Kinematic</option><option value="character">Character</option><option value="vehicle">Vehicle</option></select>
+                </label>
+                <label class="field">Collider shape
+                  <select data-prop="physics.shape"><option value="box">Box / Rectangle (1 × 1 × 1)</option><option value="sphere">Sphere / Circle (radius 0.5)</option><option value="capsule">Capsule (radius 0.4, height 1.6)</option><option value="mesh">Mesh / Polygon (bounding box)</option></select>
+                </label>
+                <p id="shape-hint" class="hint"></p>
+                <button type="button" data-action="view.toggle" data-overlay="colliders">Show / hide collider wireframes</button>
+                <label class="field">Mass <input type="number" min="0" step="0.1" data-prop="physics.mass" value="1"></label>
+                <label class="field">Friction <input type="number" data-prop="physics.friction" min="0" step="0.05"></label>
+                <label class="field">Bounce <input type="number" data-prop="physics.restitution" min="0" max="1" step="0.05"></label>
+                <label class="field-check"><input type="checkbox" data-prop="physics.isTrigger"> Is trigger</label>
+              </details>
+
+              <details class="component" data-component="material">
+                <summary>Material / Color</summary>
+                <label class="field">Color <input type="color" data-prop="material.color" value="#ffffff"></label>
+                <label class="field">Texture <select data-prop="material.texture" data-asset-type="image"><option value="">None</option></select></label>
+                <label class="field">Metalness <input type="range" min="0" max="1" step="0.01" value="0" data-prop="material.metalness"></label>
+                <label class="field">Roughness <input type="range" min="0" max="1" step="0.01" value="0.8" data-prop="material.roughness"></label>
+                <label class="field">Opacity <input type="range" min="0" max="1" step="0.01" value="1" data-prop="material.opacity"></label>
+                <label class="field">Emissive <input type="color" data-prop="material.emissive" ></label>
+                <div class="preset-row">
+                  <button type="button" data-action="material.preset" data-preset="gold">Gold</button>
+                  <button type="button" data-action="material.preset" data-preset="glass">Glass</button>
+                  <button type="button" data-action="material.preset" data-preset="neon">Neon</button>
+                </div>
+              </details>
+
+              <details class="component" data-component="audio">
+                <summary>Audio</summary>
+                <label class="field">Clip <select data-prop="audio.clip" data-asset-type="audio"><option value="">None</option></select></label>
+                <label class="field">Volume <input type="range" min="0" max="1" step="0.01" value="1" data-prop="audio.volume"></label>
+                <label class="field">Pitch <input type="range" min="0.25" max="3" step="0.05" value="1" data-prop="audio.pitch"></label>
+                <label class="field">Speed <input type="range" min="0.25" max="3" step="0.05" value="1" data-prop="audio.speed"></label>
+                <p class="hint">Pitch and speed change together: the clip plays at pitch × speed.</p>
+                <label class="field-check"><input type="checkbox" data-prop="audio.spatial"> Spatial 3D sound</label>
+                <label class="field">Max distance (m) <input type="number" data-prop="audio.maxDistance" min="3"></label>
+                <label class="field">Mixer bus <select data-prop="audio.bus"><option value="sfx">SFX</option><option value="music">Music</option><option value="voice">Voice</option></select></label>
+                <div class="preset-row">
+                  <button type="button" data-action="sound.preview">▶ Preview</button>
+                  <button type="button" data-action="sound.stop">■ Stop</button>
+                </div>
+                <label class="field-check"><input type="checkbox" data-prop="audio.autoplay"> Autoplay</label>
+                <label class="field-check"><input type="checkbox" data-prop="audio.loop"> Loop</label>
+              </details>
+
+              <details class="component" data-component="camera" open>
+                <summary>Camera</summary>
+                <label class="field">Field of view <input type="number" data-prop="camera.fov" min="10" max="150"></label>
+                <label class="field">Near <input type="number" data-prop="camera.near" min="0.01" step="0.1"></label>
+                <label class="field">Far <input type="number" data-prop="camera.far" min="1"></label>
+                <label class="field-check"><input type="checkbox" data-prop="camera.current"> Active camera</label>
+              </details>
+
+              <details class="component" data-component="light" open>
+                <summary>Light</summary>
+                <label class="field">Intensity <input type="number" data-prop="light.intensity" min="0" step="0.1"></label>
+                <label class="field">Range (omni / spot) <input type="number" data-prop="light.range" min="0"></label>
+                <label class="field">Angle (spot) <input type="number" data-prop="light.angle" min="1" max="89"></label>
+                <label class="field-check"><input type="checkbox" data-prop="light.castShadow"> Cast Shadows</label>
+                <label class="field-check"><input type="checkbox" data-prop="light.allShadows"> All Shadows (every object casts and receives)</label>
+              </details>
+
+              <details class="component" data-component="health" open>
+                <summary>Health</summary>
+                <label class="field">Current <input type="number" data-prop="health.current" min="0"></label>
+                <label class="field">Maximum <input type="number" data-prop="health.max" min="1"></label>
+              </details>
+
+              <details class="component" data-component="control" open>
+                <summary>On-screen control</summary>
+                <label class="field">Label <input type="text" data-prop="control.label" ></label>
+                <label class="field">Key it presses <input type="text" data-prop="control.action" placeholder="Space"></label>
+                <label class="field">Size (px) <input type="number" data-prop="control.size" min="24" max="400"></label>
+              </details>
+
+              <details class="component" data-component="terrain" open>
+                <summary>Terrain</summary>
+                <label class="field">Size <input type="number" data-prop="terrain.size" min="4" max="1000"></label>
+                <label class="field">Resolution <select data-prop="terrain.segments"><option value="32">32</option><option value="64">64</option><option value="128">128</option></select></label>
+                <button type="button" data-action="tool.terrain">Sculpt terrain</button>
+                <button type="button" data-action="physics.bake">Bake Colliders</button>
+              </details>
+
+              <details class="component" data-component="road" open>
+                <summary>Road</summary>
+                <label class="field">Width <input type="number" data-prop="road.width" min="0.5" step="0.5"></label>
+                <label class="field">Curve smoothness <input type="range" data-prop="road.smoothness" min="2" max="40" step="1"></label>
+                <label class="field">Edges <select data-prop="road.edges"><option value="none">None</option><option value="curbs">Curbs</option><option value="barriers">Barriers</option></select></label>
+                <p class="hint">Color and texture are under Material.</p>
+                <button type="button" data-action="tool.road">Add points</button>
+                <button type="button" data-action="road.flatten">Flatten terrain under road</button>
+                <button type="button" data-action="physics.bake">Bake Colliders</button>
+              </details>
+
+              <details class="component" data-component="model" open>
+                <summary>Model / Animation</summary>
+                <label class="field">Shape <select data-prop="model.primitive"><option value="none">None</option><option value="box">Box</option><option value="sphere">Sphere</option><option value="capsule">Capsule</option><option value="cylinder">Cylinder</option><option value="tree">Tree</option><option value="human">Human</option><option value="quadruped">Quadruped</option><option value="bird">Bird</option><option value="fish">Fish</option></select></label>
+                <label class="field">GLB / GLTF <select data-prop="model.asset" data-asset-type="model"><option value="">None</option></select></label>
+                <label class="field">Autoplay animation <input type="text" data-prop="model.animation" placeholder="Idle"></label>
+                <label class="field">Character type (for uploaded GLB) <select data-prop="model.rig"><option value="none">None</option><option value="human">Human</option><option value="quadruped">Quadruped</option><option value="bird">Bird</option><option value="fish">Fish</option></select></label>
+                <div id="rig-card">
+                  <p class="hint">Skeleton: show, drag the dots onto the joints, then attach.</p>
+                  <div class="preset-row">
+                    <button type="button" data-action="rig.show">Skeleton</button>
+                    <button type="button" data-action="rig.smaller">− Size</button>
+                    <button type="button" data-action="rig.bigger">+ Size</button>
+                    <button type="button" data-action="rig.reset">Auto fit</button>
+                  </div>
+                  <label class="field-check"><input type="checkbox" id="rig-mirror" checked> Mirror left / right</label>
+                  <div class="preset-row">
+                    <button type="button" data-action="rig.bind">Attach / Bind Rig</button>
+                    <button type="button" data-action="rig.unbind">Unbind</button>
+                  </div>
+                  <details><summary>Bone Name Mapping (retargeting)</summary>
+                    <div id="bone-map"></div>
+                    <button type="button" data-action="rig.share">Apply to all of this type</button>
+                  </details>
+                </div>
+                <div id="anim-card">
+                  <label class="field">Clip <select id="anim-clip"></select></label>
+                  <div class="preset-row">
+                    <button type="button" data-action="anim.preview">▶ Preview</button>
+                    <button type="button" data-action="anim.stop">■ Stop</button>
+                    <button type="button" data-action="anim.download">Download GLB</button>
+                  </div>
+                </div>
+              </details>
+
+              <details class="component" data-component="render" open>
+                <summary>Rendering</summary>
+                <label class="field-check"><input type="checkbox" data-prop="render.castShadow"> Cast Shadow</label>
+                <label class="field-check"><input type="checkbox" data-prop="render.receiveShadow"> Receive Shadow</label>
+                <p class="hint">Triangles: <strong id="tri-count">0</strong></p>
+                <label class="field">Detail (Low ↔ High) <input type="range" min="0.25" max="3" step="0.25" data-prop="render.detail"></label>
+                <label class="field-check"><input type="checkbox" data-prop="render.wireframe"> Wireframe preview</label>
+              </details>
+
+              <details class="component" data-component="vehicle" open>
+                <summary>Vehicle</summary>
+                <label class="field">Acceleration <input type="number" data-prop="vehicle.acceleration" ></label>
+                <label class="field">Brake <input type="number" data-prop="vehicle.brake" ></label>
+                <label class="field">Steering (radians) <input type="number" data-prop="vehicle.steer" step="0.05"></label>
+                <label class="field-check"><input type="checkbox" data-prop="vehicle.controls"> Drive with keys / joystick</label>
+              </details>
+
+              <details class="component" data-component="scatter" open>
+                <summary>Scatter</summary>
+                <label class="field">Shape <select data-prop="scatter.source"><option value="tree">Tree</option><option value="rock">Rock</option><option value="house">House</option><option value="grass">Grass</option><option value="box">Box</option></select></label>
+                <label class="field">Model 1 <select data-prop="scatter.model" data-asset-type="model"><option value="">None</option></select></label>
+                <label class="field">Model 2 <select data-prop="scatter.model2" data-asset-type="model"><option value="">None</option></select></label>
+                <label class="field">Count <input type="number" data-prop="scatter.count" ></label>
+                <label class="field">Area (m) <input type="number" data-prop="scatter.area" ></label>
+                <label class="field">Seed <input type="number" data-prop="scatter.seed" ></label>
+                <label class="field">Min spacing <input type="number" data-prop="scatter.minSpacing" step="0.5"></label>
+                <label class="field">Min height <input type="number" data-prop="scatter.minHeight" ></label>
+                <label class="field">Max height <input type="number" data-prop="scatter.maxHeight" ></label>
+                <label class="field">Max slope (°) <input type="number" data-prop="scatter.maxSlope" ></label>
+                <label class="field">Scale min <input type="number" data-prop="scatter.scaleMin" step="0.1"></label>
+                <label class="field">Scale max <input type="number" data-prop="scatter.scaleMax" step="0.1"></label>
+                <label class="field-check"><input type="checkbox" data-prop="scatter.randomRotationY"> Random rotation</label>
+                <label class="field-check"><input type="checkbox" data-prop="scatter.avoidRoads"> Avoid roads</label>
+                <label class="field">Road margin <input type="number" data-prop="scatter.margin" step="0.5"></label>
+              </details>
+
+              <details class="component" data-component="foliage" open>
+                <summary>Foliage</summary>
+                <label class="field">Model <select data-prop="foliage.model" data-asset-type="model"><option value="">None</option></select></label>
+                <label class="field">Color <input type="color" data-prop="foliage.color" ></label>
+                <label class="field">Radius <input type="number" data-prop="foliage.radius" ></label>
+                <label class="field">Count <input type="number" data-prop="foliage.count" ></label>
+                <label class="field">Seed <input type="number" data-prop="foliage.seed" ></label>
+                <label class="field-check"><input type="checkbox" data-prop="foliage.avoidRoads"> Avoid roads</label>
+                <label class="field">Wind strength <input type="range" min="0" max="2" step="0.05" data-prop="foliage.wind"></label>
+              </details>
+
+              <details class="component" data-component="weather" open>
+                <summary>Weather</summary>
+                <label class="field">Kind <select data-prop="weather.kind"><option value="rain">Rain</option><option value="snow">Snow</option></select></label>
+                <label class="field">Radius <input type="number" data-prop="weather.radius" ></label>
+                <label class="field">Count <input type="number" data-prop="weather.count" ></label>
+              </details>
+
+              <details class="component" data-component="script">
+                <summary>Attached Script</summary>
+                <label class="field">Script <select data-prop="script.id" data-asset-type="script"><option value="">None</option></select></label>
+                <button type="button" data-action="script.edit">Edit Script</button>
+                <button type="button" data-action="script.detach">Detach</button>
+              </details>
+
+              <button type="button" class="btn btn-block" data-action="modal.open" data-target="modal-add-component" aria-haspopup="dialog">Add Component</button>
+            </form>
+          </div>
+        </section>
+
+      </aside>
+    </div>
+
+    <!-- ================= STATUS BAR ================= -->
+    <footer id="statusbar" class="statusbar">
+      <span id="status-message" role="status">Ready</span>
+      <span id="status-project">Untitled.forge</span>
+      <span id="status-dirty" hidden>● Unsaved changes</span>
+      <span class="spacer"></span>
+      <span>Mode: <b id="status-mode">3D</b></span>
+      <span>Nodes: <b id="status-nodes">0</b></span>
+      <span>Selected: <b id="status-selected">None</b></span>
+      <span id="status-training" data-enabled="false">Training recorder: Off</span>
+    </footer>
+  </div>
+
+  <!-- ================= MODALS (native <dialog>, closed by default) ================= -->
+
+  <!-- Add GameObject -->
+  <dialog id="modal-add-node" class="modal glass" aria-labelledby="add-node-title">
+    <header class="modal-header">
+      <h2 id="add-node-title">Add GameObject</h2>
+      <form method="dialog"><button aria-label="Close">✕</button></form>
+    </header>
+    <input type="search" id="input-node-search" class="search" placeholder="Search objects…" aria-label="Search objects" autofocus>
+    
+    <!-- Sections are generated from the catalog in js/nodes.js -->
+    <div id="node-catalog" class="node-catalog">
+      <p id="node-search-empty" class="empty-state" hidden>No matching objects.</p>
+    </div>
+  </dialog>
+
+  <!-- Add Component -->
+  <dialog id="modal-add-component" class="modal glass" aria-labelledby="add-component-title">
+    <header class="modal-header">
+      <h2 id="add-component-title">Add Component</h2>
+      <form method="dialog"><button aria-label="Close">✕</button></form>
+    </header>
+    <div class="component-catalog">
+      <button type="button" data-action="component.add" data-component-type="physics">Physics / Collider</button>
+      <button type="button" data-action="component.add" data-component-type="material">Material / Color</button>
+      <button type="button" data-action="component.add" data-component-type="audio">Audio</button>
+      <button type="button" data-action="component.add" data-component-type="script">Script</button>
+      <button type="button" data-action="component.add" data-component-type="model">Model / Animation</button>
+      <button type="button" data-action="component.add" data-component-type="vehicle">Vehicle</button>
+      <button type="button" data-action="component.add" data-component-type="health">Health</button>
+    </div>
+  </dialog>
+
+  <!-- API Connect (BYOK) -->
+  <dialog id="modal-api" class="modal glass" aria-labelledby="api-title" aria-describedby="api-note">
+    <header class="modal-header">
+      <h2 id="api-title">Connect API (Bring Your Own Key)</h2>
+      <form method="dialog"><button aria-label="Close">✕</button></form>
+    </header>
+    <form id="api-form" autocomplete="off">
+      <label class="field">Provider
+        <select id="api-provider" required><option value="gemini">Google Gemini</option><option value="openai">OpenAI</option></select>
+      </label>
+      <label class="field">API key
+        <!-- No name attribute: the key must never be serialized or saved -->
+        <input type="password" id="api-key" autocomplete="off" spellcheck="false" required>
+      </label>
+      <label class="field">Model
+        <input type="text" id="api-model" placeholder="Model ID from your provider" spellcheck="false" required>
+      </label>
+      <p id="api-note" class="hint">The key is held in memory only. It is not saved to .forge files or exports, and is cleared on reload.</p>
+      <p id="api-error" class="form-error" role="alert" hidden></p>
+      <footer class="modal-footer">
+        <button type="button" data-action="api.disconnect">Disconnect</button>
+        <button type="submit" class="btn btn-primary">Connect</button>
+      </footer>
+    </form>
+  </dialog>
+
+  <!-- Settings -->
+  <dialog id="modal-export" class="modal glass" aria-labelledby="export-title">
+    <header class="modal-header">
+      <h2 id="export-title">Export game (.html)</h2>
+      <form method="dialog"><button aria-label="Close">✕</button></form>
+    </header>
+    <label class="field">Graphics quality
+      <select class="quality-select"><option value="low">Low (fastest)</option><option value="medium">Medium</option><option value="high">High</option></select>
+    </label>
+    <p class="hint">Players can change it on the start screen.</p>
+    <button type="button" class="btn" data-action="file.export-html">Export .html</button>
+  </dialog>
+
+  <dialog id="modal-zip" class="modal glass" aria-labelledby="zip-title">
+    <header class="modal-header">
+      <h2 id="zip-title">Download engine (.zip)</h2>
+      <form method="dialog"><button aria-label="Close">✕</button></form>
+    </header>
+    <form id="zip-form">
+      <label class="field-check"><input type="checkbox" checked disabled> Core 2D / 3D engine (required)</label>
+      <label class="field-check"><input type="checkbox" name="tools" checked> Terrain and road tools</label>
+      <label class="field-check"><input type="checkbox" name="ai" checked> AI agent module</label>
+      <label class="field-check"><input type="checkbox" name="templates" checked> Starter templates</label>
+      <button type="button" data-zip-all>Select all</button>
+      <button type="submit" class="btn">Download</button>
+    </form>
+  </dialog>
+
+  <dialog id="modal-settings" class="modal glass" aria-labelledby="settings-title">
+    <header class="modal-header">
+      <h2 id="settings-title">Settings</h2>
+      <form method="dialog"><button aria-label="Close">✕</button></form>
+    </header>
+    <fieldset>
+      <legend>Privacy</legend>
+      <label class="switch">
+        <input type="checkbox" id="setting-training-optin" role="switch" aria-describedby="training-note">
+        <span>Opt-in AI Training Mode (Record anonymous build steps)</span>
+      </label>
+      <p id="training-note" class="hint">Default OFF. When on, build steps are recorded on this device. API keys and asset files are never recorded.</p>
+      <button type="button" data-action="training.export">Export recorded data</button>
+      <button type="button" data-action="training.delete">Delete recorded data</button>
+    </fieldset>
+    <fieldset>
+      <legend>Graphics</legend>
+      <label class="field">Quality (editor and exported games)
+        <select class="quality-select"><option value="low">Low (fastest)</option><option value="medium">Medium</option><option value="high">High</option></select>
+      </label>
+    </fieldset>
+    <fieldset>
+      <legend>Audio mixer</legend>
+      <label class="field">Master <input type="range" min="0" max="1" step="0.01" data-bus="master"></label>
+      <label class="field">Music <input type="range" min="0" max="1" step="0.01" data-bus="music"></label>
+      <label class="field">SFX <input type="range" min="0" max="1" step="0.01" data-bus="sfx"></label>
+      <label class="field">Voice <input type="range" min="0" max="1" step="0.01" data-bus="voice"></label>
+    </fieldset>
+    <fieldset>
+      <legend>Editor</legend>
+      <label class="field-check"><input type="checkbox" id="setting-autosave" checked> Autosave a recovery copy</label>
+      <label class="field">Code font size <input type="number" id="setting-font-size" value="13" min="10" max="24"></label>
+      <button type="button" data-action="layout.reset">Reset panel layout</button>
+    </fieldset>
+  </dialog>
+
+  <!-- Command palette -->
+        <section id="ai-panel" class="panel ai-panel ai-window glass" hidden aria-labelledby="ai-title">
+          <header class="panel-header">
+            <h2 id="ai-title">AI Assistant</h2>
+            <div class="panel-actions">
+              <button type="button" class="tool" data-action="ai.clear">Clear</button>
+              <button type="button" class="tool" data-action="ai.toggle" aria-label="Close AI Assistant">
+                <svg class="icon" width="16" height="16" aria-hidden="true"><use href="#i-close"/></svg>
+              </button>
+            </div>
+          </header>
+          <div id="ai-chat" class="ai-chat" role="log" aria-label="Chat history" aria-live="polite">
+            <p class="empty-state">Connect an API key, then describe what you want to build.</p>
+          </div>
+          <details id="ai-tool-log" class="tool-log">
+            <summary>Tool calls <span id="tool-call-count" class="badge">0</span></summary>
+            <ol id="tool-call-list"></ol>
+          </details>
+          <form id="ai-form" class="ai-form">
+            <label for="ai-prompt" class="sr-only">Message the AI assistant</label>
+            <textarea id="ai-prompt" rows="3" placeholder="add player · add car · add mountain road · set walk animation" required></textarea>
+            <div class="ai-form-actions">
+              <label class="field-check"><input type="checkbox" id="ai-confirm-tools" checked> Ask before applying changes</label>
+              <button type="button" id="btn-ai-cancel" data-action="ai.cancel" hidden>Cancel</button>
+              <button type="submit" id="btn-ai-send" class="btn btn-primary">Send</button>
+            </div>
+          </form>
+        </section>
+
+
+  <!-- Confirmation (unsaved changes, delete, AI changes) -->
+  <dialog id="modal-confirm" class="modal glass" aria-labelledby="confirm-title" aria-describedby="confirm-message">
+    <h2 id="confirm-title">Are you sure?</h2>
+    <p id="confirm-message"></p>
+    <form method="dialog" class="modal-footer">
+      <button value="cancel" autofocus>Cancel</button>
+      <button value="confirm" class="btn btn-primary">Confirm</button>
+    </form>
+  </dialog>
+
+  <!-- ================= OVERLAYS ================= -->
+  <menu id="context-menu" class="context-menu glass" role="menu" aria-label="Node actions" hidden>
+    <li role="none"><button type="button" role="menuitem" data-action="modal.open" data-target="modal-add-node">Add GameObject</button></li>
+    <li role="none"><button type="button" role="menuitem" data-action="node.rename">Rename</button></li>
+    <li role="none"><button type="button" role="menuitem" data-action="node.duplicate">Duplicate</button></li>
+    <li role="none"><button type="button" role="menuitem" data-action="node.delete">Delete</button></li>
+  </menu>
+
+  <div id="toast-region" class="toast-region" aria-live="polite"></div>
+
+  <noscript><p class="noscript">Forge Desktop Engine requires JavaScript.</p></noscript>
+
+  <!-- ================= TEMPLATES ================= -->
+  <template id="tpl-tool-panel">
+    <div class="tool-panel glass">
+      <header><h3></h3><button type="button" data-tool-close aria-label="Close tool">✕</button></header>
+      <div data-tool-section="terrain">
+        <label class="field">Brush <select name="mode"><option value="raise">Raise</option><option value="lower">Lower</option><option value="smooth">Smooth</option><option value="flatten">Flatten</option></select></label>
+        <label class="field">Size <input type="range" name="size" min="0.5" max="12" step="0.5" value="4"></label>
+        <label class="field">Strength <input type="range" name="strength" min="0.05" max="1" step="0.05" value="0.4"></label>
+        <p class="hint">Drag on the terrain. Right-drag still pans.</p>
+      </div>
+      <div data-tool-section="road">
+        <p class="hint">Click the ground to add points. Drag to orbit.</p>
+        <button type="button" data-road-back>Remove last point</button>
+        <button type="button" data-road-new>New road</button>
+      </div>
+    </div>
+  </template>
+
+  <template id="tpl-node-chip">
+    <button type="button" class="chip" data-filter="" aria-pressed="false"></button>
+  </template>
+
+  <template id="tpl-node-category">
+    <section data-category=""><h3></h3></section>
+  </template>
+
+  <template id="tpl-node-option">
+    <button type="button" data-action="node.create" data-node-type=""><span></span> <small></small></button>
+  </template>
+
+  <template id="tpl-tree-node">
+    <li role="treeitem" aria-selected="false" data-node-id="" data-node-type="" tabindex="-1" draggable="true">
+      <div class="tree-row">
+        <button type="button" class="tree-caret" data-action="node.expand" aria-label="Expand or collapse">▸</button>
+        <span class="tree-icon" aria-hidden="true"></span>
+        <span class="tree-label"></span>
+        <button type="button" class="tree-visibility" data-action="node.visibility" aria-label="Toggle visibility" aria-pressed="true">👁</button>
+      </div>
+      <ul role="group"></ul>
+    </li>
+  </template>
+
+  <template id="tpl-asset-card">
+    <li class="asset-card" role="option" aria-selected="false" data-asset-id="" data-asset-type="" tabindex="-1" draggable="true">
+      <div class="asset-thumb"></div>
+      <span class="asset-name"></span>
+    </li>
+  </template>
+
+  <template id="tpl-log-entry">
+    <li class="log-entry" data-level="log"><time></time> <span class="log-message"></span> <span class="log-source"></span></li>
+  </template>
+
+  <template id="tpl-chat-message">
+    <article class="chat-message" data-role="user"><header class="chat-author"></header><div class="chat-content"></div></article>
+  </template>
+
+  <template id="tpl-tool-call">
+    <li class="tool-call" data-status="pending"><code class="tool-name"></code> <span class="tool-status">pending</span><pre class="tool-args"></pre></li>
+  </template>
+
+  <!-- ================= APP MODULES (built next) ================= -->
+  <script type="module" src="js/engine.js"></script>
+  <script type="module" src="js/objects.js"></script>
+  <script type="module" src="js/assets-project.js"></script>
+  <script type="module" src="js/editor-ai.js"></script>
+</body>
+</html>
